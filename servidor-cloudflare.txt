@@ -1,0 +1,42 @@
+// ============================================================
+// SERVIDOR DE SUSCRIPCIÓN PatoLens IA  (Cloudflare Workers)
+// Las claves de IA quedan guardadas AQUÍ (como "Secrets"), nunca en la app.
+// El usuario solo escribe un CÓDIGO DE ACCESO en Ajustes.
+//
+// Variables (Settings > Variables and Secrets del Worker):
+//   CODIGOS         = codigo1,codigo2,codigo3      (los códigos de tus suscriptores)
+//   ANTHROPIC_KEY / OPENAI_KEY / GEMINI_KEY / OPENROUTER_KEY  (al menos una)
+//   Opcional: MODELO_ANTHROPIC, MODELO_OPENAI, MODELO_GEMINI, MODELO_OPENROUTER
+// Para dar de baja a un suscriptor, quita su código de CODIGOS.
+// ============================================================
+export default {
+  async fetch(req, env) {
+    const cors = {'access-control-allow-origin':'*','access-control-allow-headers':'content-type,x-codigo','access-control-allow-methods':'POST,OPTIONS'};
+    const out = (o, s = 200) => new Response(JSON.stringify(o), {status: s, headers: {...cors, 'content-type': 'application/json'}});
+    if (req.method === 'OPTIONS') return new Response(null, {headers: cors});
+    if (req.method !== 'POST') return out({error: 'Método no permitido'}, 405);
+    const cod = (req.headers.get('x-codigo') || '').trim();
+    if (!cod || !(env.CODIGOS || '').split(',').map(s => s.trim()).includes(cod)) return out({error: 'Código de acceso inválido'}, 401);
+    let b; try { b = await req.json(); } catch (e) { return out({error: 'Solicitud inválida'}, 400); }
+    const imgs = (b.imgs || []).slice(0, 3), txt = String(b.txt || '').slice(0, 20000), max = Math.min(+b.max || 1500, 6000);
+    const raw = u => u.split(',')[1];
+    try {
+      let t, r, j;
+      if (env.ANTHROPIC_KEY) {
+        r = await fetch('https://api.anthropic.com/v1/messages', {method: 'POST', headers: {'content-type': 'application/json', 'x-api-key': env.ANTHROPIC_KEY, 'anthropic-version': '2023-06-01'},
+          body: JSON.stringify({model: env.MODELO_ANTHROPIC || 'claude-sonnet-4-6', max_tokens: max, messages: [{role: 'user', content: [...imgs.map(u => ({type: 'image', source: {type: 'base64', media_type: 'image/jpeg', data: raw(u)}})), {type: 'text', text: txt}]}]})});
+        j = await r.json(); if (!r.ok) throw Error(j.error?.message || 'Error Anthropic'); t = j.content.map(x => x.text || '').join('');
+      } else if (env.GEMINI_KEY) {
+        r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${env.MODELO_GEMINI || 'gemini-2.5-flash'}:generateContent?key=${env.GEMINI_KEY}`, {method: 'POST', headers: {'content-type': 'application/json'},
+          body: JSON.stringify({contents: [{parts: [{text: txt}, ...imgs.map(u => ({inline_data: {mime_type: 'image/jpeg', data: raw(u)}}))]}], generationConfig: {maxOutputTokens: max * 2}})});
+        j = await r.json(); if (!r.ok) throw Error(j.error?.message || 'Error Gemini'); t = j.candidates[0].content.parts.map(x => x.text || '').join('');
+      } else if (env.OPENAI_KEY || env.OPENROUTER_KEY) {
+        const o = !!env.OPENAI_KEY;
+        r = await fetch(o ? 'https://api.openai.com/v1/chat/completions' : 'https://openrouter.ai/api/v1/chat/completions', {method: 'POST', headers: {'content-type': 'application/json', authorization: 'Bearer ' + (o ? env.OPENAI_KEY : env.OPENROUTER_KEY)},
+          body: JSON.stringify({model: o ? (env.MODELO_OPENAI || 'gpt-4o') : (env.MODELO_OPENROUTER || 'google/gemini-2.5-flash'), messages: [{role: 'user', content: [{type: 'text', text: txt}, ...imgs.map(u => ({type: 'image_url', image_url: {url: u}}))]}]})});
+        j = await r.json(); if (!r.ok) throw Error(j.error?.message || 'Error proveedor'); t = j.choices[0].message.content;
+      } else return out({error: 'El servidor no tiene claves configuradas'}, 500);
+      return out({texto: t});
+    } catch (e) { return out({error: String(e.message || e)}, 502); }
+  }
+};
